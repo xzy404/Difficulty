@@ -1,0 +1,10 @@
+{
+  "name": "hydro-data-log",
+  "version": "1.0.0",
+  "description": "Site access / login audit log for HydroOJ, viewable at /data by superusers only.",
+  "main": "index.ts",
+  "license": "MIT",
+  "scripts": {
+    "test": "node tests/run.js"
+  }
+}

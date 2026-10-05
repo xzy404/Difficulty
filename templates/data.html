@@ -1,0 +1,83 @@
+{% set page_name = "data" %}
+{% extends "layout/basic.html" %}
+{% block content %}
+<div class="row">
+  <div class="columns">
+    <div class="section">
+      <div class="section__header">
+        <h1 class="section__title">{{ _('Access Log') }}</h1>
+        <div class="section__body">
+          <form method="get" class="form__item" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input class="textbox" type="text" name="ip" value="{{ filters.ip }}" placeholder="{{ _('IP contains') }}" style="width:12rem">
+            <input class="textbox" type="number" name="uid" value="{{ filters.uid }}" placeholder="uid" style="width:7rem">
+            <select name="type" class="textbox" style="width:9rem">
+              <option value="">{{ _('All types') }}</option>
+              <option value="login" {% if filters.type == 'login' %}selected{% endif %}>{{ _('Login') }}</option>
+              <option value="logout" {% if filters.type == 'logout' %}selected{% endif %}>{{ _('Logout') }}</option>
+            </select>
+            <button class="button button--primary" type="submit">{{ _('Filter') }}</button>
+          </form>
+          <p class="help-text">{{ _('Total {0} records').format(count) }}</p>
+        </div>
+      </div>
+      <div class="section__body">
+        <table class="data-table">
+          <colgroup>
+            <col style="width:11rem">
+            <col style="width:6rem">
+            <col style="width:9rem">
+            <col style="width:12rem">
+            <col>
+          </colgroup>
+          <thead>
+            <tr>
+              <th>{{ _('Time') }}</th>
+              <th>{{ _('Type') }}</th>
+              <th>{{ _('User') }}</th>
+              <th>{{ _('IP') }}</th>
+              <th>{{ _('Path') }}</th>
+            </tr>
+          </thead>
+          <tbody>
+          {%- for log in logs -%}
+            <tr>
+              <td>{{ datetimeSpan(log.time)|safe }}</td>
+              <td>
+                {%- if log.type == 'login' -%}
+                  <span class="tag tag--success">{{ _('Login') }}</span>
+                {%- elif log.type == 'logout' -%}
+                  <span class="tag">{{ _('Logout') }}</span>
+                {%- else -%}
+                  <span class="tag tag--secondary">{{ _('View') }}</span>
+                {%- endif -%}
+              </td>
+              <td>
+                {%- if log.uid -%}
+                  <a href="/user/{{ log.uid }}">{{ log.uname }}</a>
+                {%- else -%}
+                  {{ log.uname or _('Guest') }}
+                {%- endif -%}
+              </td>
+              <td><span class="mono">{{ log.ip }}</span></td>
+              <td><span class="mono">{{ log.path }}</span></td>
+            </tr>
+          {%- endfor -%}
+          </tbody>
+        </table>
+        {% if logs|length == 0 %}
+        <p class="help-text">{{ _('No records yet.') }}</p>
+        {% endif %}
+        <ul class="pager">
+          {% if hasPrev %}
+          <li><a class="pager__item prev link" href="?page={{ page - 1 }}&uid={{ filters.uid }}&ip={{ filters.ip }}&type={{ filters.type }}">{{ _('pager_prev') }}</a></li>
+          {% endif %}
+          <li><span class="pager__item current">{{ page }} / {{ numPages }}</span></li>
+          {% if hasNext %}
+          <li><a class="pager__item next link" href="?page={{ page + 1 }}&uid={{ filters.uid }}&ip={{ filters.ip }}&type={{ filters.type }}">{{ _('pager_next') }}</a></li>
+          {% endif %}
+        </ul>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
