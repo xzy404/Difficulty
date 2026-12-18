@@ -1,10 +1,17 @@
 {
-  "name": "hydro-data-log",
+  "name": "hydro-plugin-rgb-difficulty",
   "version": "1.0.0",
-  "description": "Site access / login audit log for HydroOJ, viewable at /data by superusers only.",
+  "description": "让 Hydro 的题目难度按 RGB（思维 / 算法 / 代码）三个维度展示与编辑",
   "main": "index.ts",
+  "author": "xzy404",
   "license": "MIT",
-  "scripts": {
-    "test": "node tests/run.js"
+  "keywords": [
+    "hydro",
+    "hydrooj",
+    "addon",
+    "difficulty"
+  ],
+  "engines": {
+    "node": ">=22"
   }
 }

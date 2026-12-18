@@ -1,316 +1,301 @@
-/*
- * hydro-data-log — 站点访问 / 登录审计日志
+/**
+ * hydro-plugin-rgb-difficulty
+ * ---------------------------------------------------------------------------
+ * 让 Hydro 的「题目难度」按 RGB 三维显示与编辑：
+ *   R(Red)   思维   1~F
+ *   G(Green) 算法   1~F
+ *   B(Blue)  代码   1~F
+ * 三个通道各占一位十六进制（1-9 / A-F），整体颜色 = #RGB。
  *
- * 页面：/data （仅超级管理员 PRIV_EDIT_SYSTEM 可访问）
+ * 覆盖范围：
+ *   1. 题目列表  /p                 —— 顶栏「难度」→「思维 | 算法 | 代码」，每行显示 x | x | x
+ *   2. 题目详情  /p/:pid            —— 标题下方的难度 tag 显示 x | x | x
+ *   3. 题目编辑  /p/:pid/edit       —— 难度输入框 → 思维 / 算法 / 代码 三个输入框
  *
- * 记录内容：uid、真实 IP、访问路径、登录时间、登出时间。
- *
- * 关于「真实 IP」：
- * Hydro 自身的 @hydrooj/framework/base.ts 已经按系统设置 `server.xff` 解析过 IP：
- *     ip: (headers[xff] || ctx.request.ip).split(',')[0].trim()
- * 所以这里直接用 `h.request.ip` 即可拿到与 Hydro 全站一致的「真实 IP」，
- * 与 @hydrooj/geoip 插件的取IP 方式相同（它同样只用 `h.request.ip`）。
- * 站点位于反向代理之后时，需要在「系统设置 → 服务器」里把 `server.xff`
- * 配成 X-Forwarded-For（或实际使用的头），否则拿到的会是代理的地址。
+ * 实现方式：
+ *   - 数据存放在题目文档的附加字段 rgbDifficulty: [r, g, b] 上，
+ *     不动 Hydro 自带的 difficulty 字段（它被后端限制为 1~10，无法直接存 #RGB）。
+ *   - 后端提供两个接口：
+ *       GET  /rgb-difficulty/map   批量 / 单个读取（按 docId 或 pid）
+ *       POST /rgb-difficulty/set   保存（需要该题目的编辑权限）
+ *   - 通过 addServerLayer 往所有 HTML 页面 </body> 前注入一段脚本 + public/rgb-difficulty.js，
+ *     全部界面改动都在前端完成，因此不覆盖任何 Hydro 模板，升级 Hydro 时不会失效。
  */
+
 import {
-    Context, Handler, PRIV, Schema, UserModel,
+    Context, DocumentModel, Handler, PERM, PRIV, ProblemModel, ProblemNotFoundError, Schema, ValidationError,
 } from 'hydrooj';
+import { safeJson } from '../Shared/safe-json';
+
+/** 附加在题目文档上的字段名（数组 [r, g, b]，取值 0~15） */
+const RGB_FIELD = 'rgbDifficulty';
+/** public/ 下的前端脚本，会被 Hydro 以 /rgb-difficulty.js 提供 */
+const ASSET_PATH = '/rgb-difficulty.js';
+/** 改了 public/rgb-difficulty.js 之后请把这个数字 +1，用来刷新浏览器缓存（对应 <script src="...?v=N">） */
+const ASSET_VERSION = '4';
+/** 单次批量查询最多接受多少个 docId */
+const MAX_IDS = 500;
+
+export const name = 'rgb-difficulty';
 
 export const Config = Schema.object({
-    enabled: Schema.boolean().default(true).description('是否记录访问日志'),
-    // 需要完全忽略的路径前缀（静态资源、健康检查等）
-    ignorePaths: Schema.string().default('/static/,/resource/,/favicon,/theme-,/hydro-,/apple-touch-icon')
-        .description('这些路径前缀的请求不记录，用英文逗号分隔'),
-    // 只记录页面访问，不记录 POST 等接口调用
-    onlyPageView: Schema.boolean().default(true).description('只记录页面访问（GET），忽略接口调用'),
-    // 保留天数，0 表示永久保留
-    retainDays: Schema.number().default(30).description('日志保留天数，0 表示不自动清理'),
-    pageSize: Schema.number().default(50).description('每页显示条数'),
-}).extra('family', 'setting_data_log');
+    enabled: Schema.boolean().default(true).description('Enable RGB difficulty'),
+    pipeColor: Schema.string().default('#000').description('Color of the "Total" column in the table header'),
+    contrastShadow: Schema.boolean().default(false).description('Add a white outline for dark colors (better on dark themes)'),
+    keepLabelOnDetail: Schema.boolean().default(true).description('Keep the "Difficulty:" prefix on the problem detail page'),
+    labels: Schema.array(Schema.string()).default(['思维', '算法', '代码']).description('Display names of the three channels'),
+    unsetMode: Schema.union(['placeholder', 'keep']).default('placeholder').description('Display mode for problems without RGB difficulty'),
+});
 
-const COLLECTION = 'data_log';
-
-export interface LogDoc {
-    _id: any;
-    uid: number;
-    uname: string;
-    ip: string;
-    path: string;
-    method: string;
-    domainId: string;
-    ua: string;
-    /** 'view' 页面访问 | 'login' 登录 | 'logout' 登出 */
-    type: 'view' | 'login' | 'logout';
-    /** 会话 id，用于把同一个会话的访问串起来 */
-    sid?: string;
-    time: Date;
+interface RgbConfig {
+    enabled: boolean;
+    pipeColor: string;
+    contrastShadow: boolean;
+    keepLabelOnDetail: boolean;
+    labels: string[];
+    unsetMode: 'placeholder' | 'keep';
 }
 
-/**
- * 把请求路径规整成「站内路径」。
- *
- * 需求：访问 https://oj.xzy404.top/data 要显示成 /data，即
- *  - 去掉 scheme + host 前缀
- *  - 去掉域名前缀 /d/<domainId>（Hydro 用它区分域名，见 service/layers/domain.ts）
- *  - 去掉查询串（?page=2 之类），只保留路径
- */
-export function normalizePath(rawPath: string, _domainId?: string): string {
-    if (!rawPath) return '/';
-    // 已经是纯路径时直接处理；防止被传入完整 URL
-    let p = String(rawPath);
-    const schemeIdx = p.indexOf('://');
-    if (schemeIdx >= 0) {
-        const afterScheme = p.slice(schemeIdx + 3);
-        const slash = afterScheme.indexOf('/');
-        p = slash >= 0 ? afterScheme.slice(slash) : '/';
-    }
-    // 去掉查询串与 hash
-    p = p.split('#')[0].split('?')[0];
-    if (!p.startsWith('/')) p = `/${p}`;
-    // 去掉域名路由前缀 /d/<domainId>
-    p = p.replace(/^\/d\/[^/]+(?=\/|$)/, '');
-    if (!p) p = '/';
-    // 归一化重复斜杠，去掉结尾斜杠（根路径除外）
-    p = p.replace(/\/{2,}/g, '/');
-    if (p.length > 1) p = p.replace(/\/+$/, '');
-    return p || '/';
+const DEFAULT_CONFIG: RgbConfig = {
+    enabled: true,
+    pipeColor: '#000',
+    contrastShadow: false,
+    keepLabelOnDetail: true,
+    labels: ['思维', '算法', '代码'],
+    unsetMode: 'placeholder',
+};
+
+let config: RgbConfig = { ...DEFAULT_CONFIG };
+let logger: any = console;
+
+/* ------------------------------------------------------------------ utils */
+
+function toStr(value: unknown): string {
+    if (value === undefined || value === null) return '';
+    return `${value}`.trim();
 }
 
-/**
- * 判断该请求是否应当被忽略（静态资源等）。
- *
- * 前缀同时兼容带斜杠和不带斜杠两种写法：配置 `/static` 与 `/static/`
- * 都能匹配到 /static/x.js—— 否则管理员少写一个斜杠就会静默漏记。
- */
-export function shouldIgnore(path: string, ignorePaths: string[]): boolean {
-    for (const prefix of ignorePaths) {
-        if (!prefix) continue;
-        if (path === prefix || path.startsWith(prefix)) return true;
-        if (!prefix.endsWith('/') && path.startsWith(`${prefix}/`)) return true;
-    }
-    return false;
+/** 只接受能拼进 URL 的域名 id，避免拼出奇怪的东西 */
+function normalizeDomainId(raw: unknown): string | null {
+    const v = toStr(raw);
+    return /^[A-Za-z0-9_-]{1,64}$/.test(v) ? v : null;
 }
 
-/** 把配置里的逗号分隔字符串解析成前缀数组。 */
-export function parseIgnorePaths(raw: string): string[] {
-    return String(raw || '')
-        .split(',')
-        .map((i) => i.trim())
-        .filter((i) => i && i.startsWith('/'));
-}
-
-/**
- * 取得真实 IP。
- *
- * 与 Hydro 全站保持一致：优先用框架已解析好的 request.ip
- * （framework/base.ts 会按 server.xff 取 XFF 的第一段）。
- * 兜底时才自己解析 X-Forwarded-For，避免被伪造的多段头部带偏。
- */
-export function resolveIp(request: any): string {
-    const direct = request?.ip;
-    if (direct) return String(direct).trim();
-    const headers = request?.headers || {};
-    const xff = headers['x-forwarded-for'];
-    if (xff) return String(xff).split(',')[0].trim();
-    return '';
-}
-
-/**
- * 插件配置的默认值。
- *
- * 放在模块级而不是 apply() 的局部变量里：handler 与中间件都要读它，
- * 而它们不在 apply() 的作用域内。
- *
- * 必须是**摊平后的普通对象**：loader 传来的 config 是 SettingService 的 Proxy，
- * 既不能直接挂在 ctx 上（见 readConfig 注释第 3 点），也不适合当长期持有的默认值。
- */
-let defaults: any = {};
-
-/**
- * 把 SettingService 的 Proxy / bigint 摊平成普通对象。
- * `Object.create(null)` 避免原型链上的 getter 被意外触发。
- */
-function plainConfig(value: any): any {
-    const out: any = {};
-    if (!value || typeof value !== 'object') return out;
-    for (const key of Object.keys(value)) {
-        let v;
-        try { v = value[key]; } catch (e) { continue; }
-        if (typeof v === 'bigint') out[key] = Number(v);
-        else if (typeof v === 'function') continue;
-        else out[key] = v;
+/** 读取数据库里存的 [r, g, b]，非法值视为「未设置」 */
+function parseStoredRgb(value: unknown): number[] | null {
+    if (!Array.isArray(value) || value.length < 3) return null;
+    const out: number[] = [];
+    for (let i = 0; i < 3; i += 1) {
+        const n = Math.trunc(Number(value[i]));
+        if (!Number.isFinite(n) || n < 0 || n > 15) return null;
+        out.push(n);
     }
     return out;
 }
 
+/** 解析一个通道：空 → null（清除），非法 → 抛错 */
+function parseChannel(value: unknown, field: string): number | null {
+    const raw = toStr(value);
+    if (!raw) return null;
+    if (!/^[0-9a-fA-F]$/.test(raw)) throw new ValidationError(field);
+    const n = Number.parseInt(raw, 16);
+    if (n < 1 || n > 15) throw new ValidationError(field, '1-9 / A-F');
+    return n;
+}
+
+/** 题目编辑权限：自己的题需要 PERM_EDIT_PROBLEM_SELF，否则需要 PERM_EDIT_PROBLEM */
+function assertCanEditProblem(handler: Handler, pdoc: any) {
+    if (!handler.user.own(pdoc, PERM.PERM_EDIT_PROBLEM_SELF)) handler.checkPerm(PERM.PERM_EDIT_PROBLEM);
+}
+
+/* --------------------------------------------------------------- handlers */
+
+/** GET /rgb-difficulty/map?domainId=system&ids=1,2,3  或  ...&pid=C1000 */
+class RgbMapHandler extends Handler {
+    noCheckPermView = true;
+
+    async get() {
+        const domainId = normalizeDomainId(this.args.domainId) || this.domain?._id || 'system';
+        const idsRaw = toStr(this.args.ids);
+        const pidRaw = toStr(this.args.pid);
+        const data: Record<string, number[]> = {};
+        try {
+            if (idsRaw) {
+                const ids = Array.from(new Set(
+                    idsRaw.split(',')
+                        .map((i) => Number.parseInt(i.trim(), 10))
+                        .filter((i) => Number.isSafeInteger(i) && i > 0),
+                )).slice(0, MAX_IDS);
+                if (ids.length) {
+                    const pdocs = await DocumentModel.getMulti(
+                        domainId,
+                        DocumentModel.TYPE_PROBLEM,
+                        { docId: { $in: ids } } as any,
+                        ['docId', RGB_FIELD] as any,
+                    ).toArray();
+                    for (const pdoc of pdocs) {
+                        const rgb = parseStoredRgb((pdoc as any)[RGB_FIELD]);
+                        if (rgb) data[`${pdoc.docId}`] = rgb;
+                    }
+                }
+            } else if (pidRaw) {
+                const pdoc = await ProblemModel.get(domainId, pidRaw, ['docId', RGB_FIELD] as any);
+                const rgb = pdoc ? parseStoredRgb((pdoc as any)[RGB_FIELD]) : null;
+                if (rgb) data[pidRaw] = rgb;
+            }
+        } catch (e: any) {
+            logger.warn('query failed (%s): %s', domainId, e?.message || e);
+        }
+        this.response.body = { data };
+    }
+}
+
+/** POST /rgb-difficulty/set   body: domainId, id(=pid 或 docId), r, g, b */
+class RgbSetHandler extends Handler {
+    noCheckPermView = true;
+
+    async post() {
+        this.checkPriv(PRIV.PRIV_USER_PROFILE);
+        const domainId = normalizeDomainId(this.args.domainId) || this.domain?._id || 'system';
+        const id = toStr(this.args.id) || toStr(this.args.pid);
+        if (!id) throw new ValidationError('id');
+
+        const pdoc = await ProblemModel.get(domainId, id, ['docId', 'pid', 'owner', 'maintainer'] as any);
+        if (!pdoc) throw new ProblemNotFoundError(domainId, id);
+        assertCanEditProblem(this, pdoc);
+
+        const r = parseChannel(this.args.r, 'r');
+        const g = parseChannel(this.args.g, 'g');
+        const b = parseChannel(this.args.b, 'b');
+        const filled = [r, g, b].filter((i) => i !== null).length;
+        if (filled !== 0 && filled !== 3) throw new ValidationError('rgb', '3 channels');
+
+        if (filled === 0) {
+            await DocumentModel.set(domainId, DocumentModel.TYPE_PROBLEM, pdoc.docId, null, { [RGB_FIELD]: '' } as any);
+        } else {
+            await DocumentModel.set(
+                domainId, DocumentModel.TYPE_PROBLEM, pdoc.docId, { [RGB_FIELD]: [r, g, b] } as any,
+            );
+        }
+        this.response.body = { ok: true, docId: pdoc.docId, rgb: filled === 0 ? null : [r, g, b] };
+    }
+}
+
+/* ------------------------------------------------------------ injection */
+
+/** 列表页：抓出所有 tr[data-pid] 的数字 docId */
+function extractListDocIds(html: string): number[] {
+    const out: number[] = [];
+    const re = /data-pid="(\d+)"/g;
+    let m: RegExpExecArray | null = re.exec(html);
+    while (m) {
+        const n = Number(m[1]);
+        if (Number.isSafeInteger(n) && n > 0 && out.indexOf(n) < 0) out.push(n);
+        m = re.exec(html);
+    }
+    return out;
+}
+
+/** 详情页：优先取 UiContextNew 里的 problemNumId，退而求其次取 canonical 链接里的 pid */
+function extractDetailTarget(html: string): { key: string; docId?: number; pid?: string } | null {
+    const numId = /problemNumId\D{0,4}(\d+)/.exec(html);
+    if (numId) return { key: numId[1], docId: Number(numId[1]) };
+    const canon = /rel="canonical" href="[^"]*\/p\/([^"/?#]+)/.exec(html);
+    if (canon) {
+        const pid = decodeURIComponent(canon[1]);
+        return { key: pid, pid };
+    }
+    return null;
+}
+
 /**
- * 读取本插件的配置。
- *
- * 三个容易踩的点：
- *  1. `Handler` 上**没有** `this.setting`，只有 `this.ctx.setting`（见 service/setting.ts）。
- *     写 `this.setting[...]` 会在页面上抛
- *     `Cannot read properties of undefined (reading 'hydro-data-log')`。
- *  2. 插件配置被 scope 包了一层：loader.ts 的 buildSchema 会把 schema 变成
- *     `Schema.object({ [scope]: schema })`，所以 `ctx.setting.get('hydro-data-log')`
- *     返回的是 `{ 'hydro-data-log': {...} }`，要再取一层才是字段本身。
- *     而 `apply(ctx, config)` 收到的 config 已经是解包后的（loader 里取了 res[configScope]）。
- *  3. **绝不能把 loader 给的 config 挂到 ctx 上**（如 `ctx.__foo = config`）：
- *     它是 SettingService 的 Proxy，往 ctx 上挂会让整个ctx 被序列化时一并走到，
- *     触发 `Cannot mix BigInt and other types` —— 表现为**全站页面 500**
- *     （连 nav.html 里的 ctx.setting.get 都受影响），而不只是本插件的页面。
- *     报错位置在官方模板里，看起来完全不像这里的问题。
+ * 首屏数据直接渲染进 HTML：这样页面不用再请求 /rgb-difficulty/map。
+ * ids 表示「这些题的答案已经在 data 里了（不在 data 里 = 未设置）」，
+ * pjax 换页后新出现的题目才会回落到接口查询。
  */
-export function readConfig(ctx: any): any {
-    const scope = 'hydro-data-log';
+async function buildEmbedPayload(html: string, domainId: string) {
+    const isList = html.includes('data-page="problem_main"');
+    const isDetail = html.includes('data-page="problem_detail"');
+    if (!isList && !isDetail) return null;
+
+    const data: Record<string, number[]> = {};
+    const ids: string[] = [];
+
+    if (isList) {
+        const docIds = extractListDocIds(html).slice(0, MAX_IDS);
+        if (!docIds.length) return null;
+        for (const docId of docIds) ids.push(`${docId}`);
+        const pdocs = await DocumentModel.getMulti(
+            domainId, DocumentModel.TYPE_PROBLEM, { docId: { $in: docIds } } as any, ['docId', RGB_FIELD] as any,
+        ).toArray();
+        for (const pdoc of pdocs) {
+            const rgb = parseStoredRgb((pdoc as any)[RGB_FIELD]);
+            if (rgb) data[`${pdoc.docId}`] = rgb;
+        }
+        return { data, ids };
+    }
+
+    const target = extractDetailTarget(html);
+    if (!target) return null;
+    const pdoc = await ProblemModel.get(
+        domainId, target.docId ?? target.pid, ['docId', 'pid', RGB_FIELD] as any,
+    );
+    const rgb = pdoc ? parseStoredRgb((pdoc as any)[RGB_FIELD]) : null;
+    // 前端可能按 docId 也可能按 pid 查，两种 key 都塞进去
+    const keys = Array.from(new Set([target.key, `${pdoc?.docId ?? ''}`, pdoc?.pid || ''].filter((i) => i)));
+    for (const key of keys) {
+        ids.push(key);
+        if (rgb) data[key] = rgb;
+    }
+    return { data, ids };
+}
+
+async function injectAsset(koaCtx: any) {
+    const body = koaCtx.body;
+    if (typeof body !== 'string') return;
+    const type = `${koaCtx.response?.type || koaCtx.type || ''}`;
+    if (type && !type.includes('html')) return;
+    if (body.includes(ASSET_PATH)) return;
+
+    let dataScript = '';
     try {
-        const got = ctx.setting.get(scope);
-        return { ...plainConfig(got?.[scope] ?? got), ...defaults };
-    } catch (e) {
-        return { ...defaults };
-    }
-}
-
-function unameOf(user: any): string {
-    if (!user) return '';
-    if (user._id === 0) return '(未登录)';
-    return user.uname || `uid ${user._id}`;
-}
-
-class DataLogHandler extends Handler {
-    async prepare() {
-        this.checkPriv(PRIV.PRIV_EDIT_SYSTEM);
+        const payload = await buildEmbedPayload(body, koaCtx.domainId || 'system');
+        if (payload) dataScript = `<script>window.HydroRgbDifficultyData=${safeJson(payload)};</script>`;
+    } catch (e: any) {
+        logger.warn('embed rgb data failed: %s', e?.message || e);
     }
 
-    async get({ type, uid, ip, page = 1 }) {
-        const cfg = readConfig(this.ctx);
-        const limit = Math.min(Math.max(Number(cfg.pageSize) || 50, 10), 200);
-        const pageNo = Math.max(Number(page) || 1, 1);
-
-        const query: any = {};
-        if (type === 'login' || type === 'logout') query.type = type;
-        if (uid) query.uid = Number(uid);
-        if (ip) query.ip = { $regex: String(ip).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') };
-
-        const coll = (this.ctx as any).db.collection(COLLECTION);
-        const [docs, count] = await Promise.all([
-            coll.find(query).sort({ time: -1 }).skip((pageNo - 1) * limit).limit(limit).toArray(),
-            coll.countDocuments(query),
-        ]);
-
-        // 把涉及的 uid 一次性取回，避免页面上出现「未知用户」
-        const uids = [...new Set(docs.map((d) => d.uid).filter((i) => i && i !== 0))];
-        const udict = uids.length ? await UserModel.getList('system', uids) : {};
-
-        this.response.body = {
-            logs: docs.map((d) => ({ ...d, uname: udict[d.uid]?.uname || d.uname || `uid ${d.uid}` })),
-            page: pageNo,
-            numPages: Math.max(Math.ceil(count / limit), 1),
-            count,
-            filters: { type: type || '', uid: uid || '', ip: ip || '' },
-            // 供模板判断能否显示分页
-            hasPrev: pageNo > 1,
-            hasNext: pageNo * limit < count,
-        };
-        this.response.template = 'data.html';
-    }
+    const tag = dataScript
+        + `<script>window.HydroRgbDifficulty=${safeJson(config)};</script>`
+        + `<script src="${ASSET_PATH}?v=${ASSET_VERSION}"></script>`;
+    const idx = body.lastIndexOf('</body>');
+    koaCtx.body = idx >= 0 ? `${body.slice(0, idx)}${tag}${body.slice(idx)}` : body + tag;
 }
 
-export function apply(ctx: Context, config: typeof Config) {
-    // 摊平成普通对象存到模块级，供 handler / 中间件使用
-    defaults = plainConfig(config);
-    const coll = (ctx as any).db.collection(COLLECTION);
+/* ------------------------------------------------------------------ apply */
 
-    ctx.inject(['server'], ({ server }) => {
-        server.addServerLayer('data_log', async (c, next) => {
+export async function apply(ctx: Context, rawConfig?: Partial<RgbConfig>) {
+    config = { ...DEFAULT_CONFIG, ...(rawConfig || {}) };
+    if (!Array.isArray(config.labels) || config.labels.length !== 3) config.labels = [...DEFAULT_CONFIG.labels];
+    logger = (ctx as any).logger ? (ctx as any).logger('rgb-difficulty') : console;
+
+    ctx.Route('rgb_difficulty_map', '/rgb-difficulty/map', RgbMapHandler);
+    ctx.Route('rgb_difficulty_set', '/rgb-difficulty/set', RgbSetHandler);
+
+    if (config.enabled === false) {
+        logger.info('disabled by config, only api routes are registered');
+        return;
+    }
+
+    ctx.inject(['server'], (childCtx: any) => {
+        childCtx.server.addServerLayer('rgb-difficulty-inject', async (c: any, next: any) => {
             await next();
-            const cfgNow: any = readConfig(ctx);
-            if (cfgNow.enabled === false) return;
-            const request = (c as any).HydroContext?.request;
-            if (!request || request.websocket) return;
-            const path = normalizePath(request.path);
-            if (shouldIgnore(path, parseIgnorePaths(cfgNow.ignorePaths))) return;
-            const method = String(request.method || 'get').toLowerCase();
-            if (cfgNow.onlyPageView && method !== 'get') return;
-
-            const hydroCtx = (c as any).HydroContext || {};
-            const user = hydroCtx.user;
-            await coll.insertOne({
-                uid: user?._id ?? 0,
-                uname: unameOf(user),
-                ip: resolveIp(request),
-                path,
-                method,
-                domainId: hydroCtx.domain?._id || hydroCtx.args?.domainId || 'system',
-                ua: String(request.headers?.['user-agent'] || '').slice(0, 512),
-                type: 'view',
-                sid: (c as any).session?._id ? String((c as any).session._id) : undefined,
-                time: new Date(),
-            } as any).catch(() => {});
-        });
-
-        // 登录：框架在 successfulAuth 里串行触发 auth/login（handler/user.ts）
-        server.ctx.on('auth/login', async (h: any, udoc: any) => {
-            if (udoc?._id === 0) return; // 登出也走 successfulAuth，但不发这个事件
-            await coll.insertOne({
-                uid: udoc._id,
-                uname: udoc.uname,
-                ip: resolveIp(h?.request),
-                path: normalizePath(h?.request?.path),
-                method: String(h?.request?.method || 'post').toLowerCase(),
-                domainId: h?.args?.domainId || 'system',
-                ua: String(h?.request?.headers?.['user-agent'] || '').slice(0, 512),
-                type: 'login',
-                sid: h?.session?._id ? String(h.session._id) : undefined,
-                time: new Date(),
-            } as any).catch(() => {});
+            try {
+                await injectAsset(c);
+            } catch (e: any) {
+                logger.warn('inject failed: %s', e?.message || e);
+            }
         });
     });
-
-    // 登出：UserLogoutHandler 的 post 里不会触发 auth/login，需要单独挂 after 钩子。
-    // handler 名由类名去掉 Handler 后缀推导（见 framework/server.ts 的 name 计算）。
-    ctx.on('handler/after/UserLogout#post', async (h: any) => {
-        const cfgNow: any = readConfig(ctx);
-        if (cfgNow.enabled === false) return;
-        // 登出后 session.uid 已被置为 0，这里从被踢下线的会话里取原 uid
-        const uid = Number(h?.session?.uid ?? 0);
-        const uname = typeof h?.session?.uname === 'string' ? h.session.uname : '';
-        await coll.insertOne({
-            uid,
-            uname: uid ? (uname || `uid ${uid}`) : '(未登录)',
-            ip: resolveIp(h?.request),
-            path: normalizePath(h?.request?.path),
-            method: 'post',
-            domainId: h?.args?.domainId || 'system',
-            ua: String(h?.request?.headers?.['user-agent'] || '').slice(0, 512),
-            type: 'logout',
-            sid: h?.session?._id ? String(h.session._id) : undefined,
-            time: new Date(),
-        } as any).catch(() => {});
-    });
-
-    ctx.Route('data', '/data', DataLogHandler);
-
-    // 按站点要求：不往顶栏注入入口，只用 /data 直接访问。
-
-    ctx.inject(['db'], (c) => {
-        c.db.ensureIndexes(coll as any,
-            { name: 'time', key: { time: -1 } },
-            { name: 'uid_time', key: { uid: 1, time: -1 } },
-            { name: 'type_time', key: { type: 1, time: -1 } },
-        );
-    });
-
-    // 定期清理过期日志
-    ctx.on('app/started', () => {
-        const days = Number(readConfig(ctx).retainDays);
-        if (!days || days <= 0) return;
-        const timer = setInterval(async () => {
-            const before = new Date(Date.now() - days * 24 * 3600 * 1000);
-            await coll.deleteMany({ time: { $lt: before } } as any).catch(() => {});
-        }, 3600 * 1000);
-        timer.unref?.();
-    });
+    logger.info('loaded, frontend: %s?v=%s', ASSET_PATH, ASSET_VERSION);
 }
-
-export { DataLogHandler };

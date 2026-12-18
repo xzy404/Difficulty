@@ -1,16 +1,6 @@
-Access Log: 访问日志
-All types: 全部类型
-Filter: 筛选
-IP: IP
-IP contains: IP 包含
-Login: 登录
-Logout: 登出
-No records yet.: 暂无记录。
-Path: 路径
-Time: 时间
-Total {0} records: 共 {0} 条记录
-Type: 类型
-User: 用户
-View: 访问
-setting_data_log: 访问日志
-data: 访问日志
+"Enable RGB difficulty": "启用 RGB 难度显示"
+"Color of the \"|\" separator": "分隔符「|」的颜色"
+"Add a white outline for dark colors (better on dark themes)": "给深色文字加白色描边（深色主题下更易读）"
+"Keep the \"Difficulty:\" prefix on the problem detail page": "题目详情页保留「难度:」前缀"
+"Display names of the three channels": "三个通道的显示名"
+"Display mode for problems without RGB difficulty": "未设置 RGB 难度时的显示方式（placeholder=灰色占位符 / keep=保留 Hydro 原数字）"
